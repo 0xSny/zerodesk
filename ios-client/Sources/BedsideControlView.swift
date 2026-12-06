@@ -153,22 +153,6 @@ struct BedsideControlView: View {
 
             // Layer 2: HUD & scroll rail (ignores keyboard so it never shifts or collides with NativeInputBar)
             ZStack {
-                if rtc.isConnected && !hudCollapsed && activeOverlay == .none && !showDrawer {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            ScrollRailView(reverseScroll: settings.reverseScroll) { dy in
-                                rtc.sendScroll(dy: dy)
-                            }
-                            .frame(width: 26, height: 150)
-                            .padding(.trailing, 10)
-                            .opacity(hudVisible ? 0.92 : 0.35)
-                        }
-                        Spacer()
-                    }
-                }
-
                 VStack(spacing: 0) {
                     if activeOverlay == .none {
                         if !hudCollapsed {
@@ -201,6 +185,24 @@ struct BedsideControlView: View {
                     }
 
                     Spacer()
+                }
+
+                if rtc.isConnected && !hudCollapsed && activeOverlay == .none && !showDrawer {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            ScrollRailView(
+                                reverseScroll: settings.reverseScroll,
+                                onScroll: { dy in rtc.sendScroll(dy: dy) },
+                                onInteraction: { wakeHud() }
+                            )
+                            .frame(width: 32, height: 136)
+                            .padding(.trailing, 10)
+                            .opacity(hudVisible ? 0.95 : 0.52)
+                        }
+                        Spacer()
+                    }
                 }
             }
             .ignoresSafeArea(.keyboard)

@@ -151,6 +151,8 @@ final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
     private var longPressPoint: CGPoint = .zero
 
     private var twoActive: Bool = false
+    private var twoFingerScrolling: Bool = false
+    private var twoLastMidY: CGFloat = 0
     private var pInitDist: CGFloat = 0
     private var pInitScale: CGFloat = 1.0
     private var pInitPanX: CGFloat = 0
@@ -376,11 +378,13 @@ final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
         let a = active[0].location(in: self)
         let b = active[1].location(in: self)
         twoActive = true
+        twoFingerScrolling = false
         pInitDist = hypot(a.x - b.x, a.y - b.y)
         pInitScale = vScale
         pInitPanX = vPanX
         pInitPanY = vPanY
         pInitMid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+        twoLastMidY = pInitMid.y
         pMaxScaleDelta = 0
     }
 
@@ -400,6 +404,7 @@ final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
             maxFingers = active.count
             totalMoved = 0
             twoActive = false
+            twoFingerScrolling = false
             pMaxScaleDelta = 0
             longPressFired = false
         } else {
@@ -505,6 +510,23 @@ final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
             let mid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
             totalMoved = max(totalMoved, hypot(mid.x - pInitMid.x, mid.y - pInitMid.y))
 
+            let isPinching = (pInitDist > 12) && (abs(dist / pInitDist - 1.0) > 0.07 || pMaxScaleDelta > 0.05)
+            if !isPinching && pInitScale <= 1.02 && fillMode == .contain {
+                if !twoFingerScrolling && abs(mid.y - pInitMid.y) > 8 {
+                    twoFingerScrolling = true
+                }
+                if twoFingerScrolling {
+                    let dy = mid.y - twoLastMidY
+                    twoLastMidY = mid.y
+                    accScrollY += dy * 7.0 * (reverseScroll ? -1.0 : 1.0)
+                    scheduleFlush()
+                    return
+                }
+            } else {
+                twoFingerScrolling = false
+            }
+            twoLastMidY = mid.y
+
             var newScale = pInitScale
             if pInitDist > 12 {
                 let scaleRatio = dist / pInitDist
@@ -545,6 +567,7 @@ final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
         let activeRemaining = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled } ?? []
         if activeRemaining.count < 2 {
             twoActive = false
+            twoFingerScrolling = false
         }
         if activeRemaining.isEmpty {
             trackedTouches.removeAll()
@@ -606,6 +629,7 @@ final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
         }
         trackedTouches.removeAll()
         twoActive = false
+        twoFingerScrolling = false
         maxFingers = 0
         accDx = 0
         accDy = 0
@@ -631,34 +655,70 @@ final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
 struct ScrollRailView: UIViewRepresentable {
     let reverseScroll: Bool
     var onScroll: (Int) -> Void
+    var onInteraction: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> ScrollRailUIView {
         let v = ScrollRailUIView()
         v.reverseScroll = reverseScroll
         v.onScroll = onScroll
+        v.onInteraction = onInteraction
         return v
     }
 
     func updateUIView(_ uiView: ScrollRailUIView, context: Context) {
         uiView.reverseScroll = reverseScroll
         uiView.onScroll = onScroll
+        uiView.onInteraction = onInteraction
     }
 }
 
 final class ScrollRailUIView: UIView {
     var reverseScroll: Bool = false
     var onScroll: ((Int) -> Void)?
+    var onInteraction: (() -> Void)?
 
+    private let idleBg = UIColor(red: 0.06, green: 0.08, blue: 0.13, alpha: 0.68)
+    private let activeBg = UIColor.systemBlue.withAlphaComponent(0.45)
+    private let idleBorder = UIColor.white.withAlphaComponent(0.28).cgColor
+    private let activeBorder = UIColor.systemBlue.cgColor
+    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
+
+    private var startTime: CFTimeInterval = 0
     private var lastY: CGFloat = 0
+    private var totalDragY: CGFloat = 0
     private var accumY: CGFloat = 0
     private var isActive: Bool = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor.white.withAlphaComponent(0.08)
-        layer.cornerRadius = 10
-        layer.borderWidth = 1
-        layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        backgroundColor = idleBg
+        layer.cornerRadius = 15
+        layer.borderWidth = 1.0
+        layer.borderColor = idleBorder
+        lightImpact.prepare()
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.distribution = .equalSpacing
+        stack.spacing = 8
+        stack.isUserInteractionEnabled = false
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        for sym in ["▲", "⇅", "▼"] {
+            let lbl = UILabel()
+            lbl.text = sym
+            lbl.font = UIFont.systemFont(ofSize: 12, weight: .bold)
+            lbl.textColor = UIColor.white.withAlphaComponent(0.85)
+            lbl.textAlignment = .center
+            stack.addArrangedSubview(lbl)
+        }
+
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
     }
 
     required init?(coder: NSCoder) {
@@ -667,10 +727,15 @@ final class ScrollRailUIView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touches.first else { return }
+        startTime = CACurrentMediaTime()
         lastY = t.location(in: self).y
+        totalDragY = 0
         accumY = 0
         isActive = true
-        backgroundColor = UIColor.systemBlue.withAlphaComponent(0.28)
+        backgroundColor = activeBg
+        layer.borderColor = activeBorder
+        lightImpact.impactOccurred()
+        onInteraction?()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -678,6 +743,7 @@ final class ScrollRailUIView: UIView {
         let y = t.location(in: self).y
         let dy = y - lastY
         lastY = y
+        totalDragY += abs(dy)
         accumY += dy * 8.5 * (reverseScroll ? -1.0 : 1.0)
         let wheel = Int(accumY)
         if abs(wheel) >= 10 {
@@ -687,14 +753,23 @@ final class ScrollRailUIView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        isActive = false
-        accumY = 0
-        backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        let dt = CACurrentMediaTime() - startTime
+        if isActive && dt < 0.22 && totalDragY < 6, let t = touches.first {
+            let y = t.location(in: self).y
+            let dir: Int = (y < bounds.height * 0.5) ? 120 : -120
+            onScroll?(dir * (reverseScroll ? -1 : 1))
+        }
+        resetVisual()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        resetVisual()
+    }
+
+    private func resetVisual() {
         isActive = false
         accumY = 0
-        backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        backgroundColor = idleBg
+        layer.borderColor = idleBorder
     }
 }

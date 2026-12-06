@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 struct TouchpadGestureView: UIViewRepresentable {
+    var sensitivity: CGFloat = 1.6
+    var reverseScroll: Bool = false
     var onMove: (Int, Int) -> Void
     var onButton: (String, String) -> Void
     var onScroll: (Int) -> Void
@@ -9,6 +11,8 @@ struct TouchpadGestureView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> TouchpadUIView {
         let view = TouchpadUIView()
+        view.sensitivity = sensitivity
+        view.reverseScroll = reverseScroll
         view.onMove = onMove
         view.onButton = onButton
         view.onScroll = onScroll
@@ -21,6 +25,8 @@ struct TouchpadGestureView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TouchpadUIView, context: Context) {
+        uiView.sensitivity = sensitivity
+        uiView.reverseScroll = reverseScroll
         uiView.onMove = onMove
         uiView.onButton = onButton
         uiView.onScroll = onScroll
@@ -28,6 +34,8 @@ struct TouchpadGestureView: UIViewRepresentable {
 }
 
 final class TouchpadUIView: UIView {
+    var sensitivity: CGFloat = 1.6
+    var reverseScroll: Bool = false
     var onMove: ((Int, Int) -> Void)?
     var onButton: ((String, String) -> Void)?
     var onScroll: ((Int) -> Void)?
@@ -93,15 +101,8 @@ final class TouchpadUIView: UIView {
             let speed = hypot(rawDx, rawDy)
             totalDistance += speed
 
-            // Velocity-aware acceleration curve for smooth one-handed 2560x1440 cursor precision
-            let gain: CGFloat
-            if speed > 14 {
-                gain = 2.25
-            } else if speed > 5 {
-                gain = 1.60
-            } else {
-                gain = 1.15
-            }
+            let accel = 0.65 + min(1.65, pow(speed, 0.72) * 0.16)
+            let gain = accel * sensitivity
 
             accumX += rawDx * gain
             accumY += rawDy * gain
@@ -127,7 +128,7 @@ final class TouchpadUIView: UIView {
                 }
             }
             if count > 0 {
-                accumScrollY += (sumDy / count) * 6.5
+                accumScrollY += (sumDy / count) * 6.5 * (reverseScroll ? -1.0 : 1.0)
                 let wheel = Int(accumScrollY)
                 if abs(wheel) >= 12 {
                     accumScrollY -= CGFloat(wheel)

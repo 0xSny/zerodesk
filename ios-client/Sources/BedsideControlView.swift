@@ -2,113 +2,111 @@ import SwiftUI
 import UIKit
 import WebRTC
 
-struct MetalVideoView: UIViewRepresentable {
-    let track: RTCVideoTrack?
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> RTCMTLVideoView {
-        let view = RTCMTLVideoView(frame: .zero)
-        view.videoContentMode = .scaleAspectFit
-        view.backgroundColor = .black
-        return view
-    }
-
-    func updateUIView(_ uiView: RTCMTLVideoView, context: Context) {
-        if context.coordinator.boundTrack !== track {
-            if let old = context.coordinator.boundTrack {
-                old.remove(uiView)
-            }
-            if let newTrack = track {
-                newTrack.add(uiView)
-            }
-            context.coordinator.boundTrack = track
-        }
-    }
-
-    static func dismantleUIView(_ uiView: RTCMTLVideoView, coordinator: Coordinator) {
-        coordinator.boundTrack?.remove(uiView)
-        coordinator.boundTrack = nil
-    }
-
-    final class Coordinator {
-        var boundTrack: RTCVideoTrack?
-    }
+private enum ActiveKeyboardOverlay {
+    case none
+    case nativeIME
+    case pcKeyboard
 }
 
 struct BedsideControlView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var settings = ZeroDeskSettings()
     @StateObject private var rtc = WebRTCManager()
     @StateObject private var discovery = DiscoveryAndWoL()
-
-    @AppStorage("zd_host_ip") private var hostIP: String = ""
-    @AppStorage("zd_host_port") private var hostPort: Int = 9527
-    @AppStorage("zd_host_mac") private var hostMAC: String = ""
-    @AppStorage("zd_pin_code") private var pinCode: String = ""
-    @AppStorage("zd_n1_ip") private var n1IP: String = ""
+    @StateObject private var viewport = ViewportController()
+    @StateObject private var keyboardObserver = KeyboardObserver()
 
     @State private var inputText: String = ""
+    @State private var isIMEFocused: Bool = false
     @State private var isDragging: Bool = false
-    @State private var isLandscape: Bool = false
-    @State private var showLandscapePad: Bool = false
+    @State private var isLandscape: Bool = true
+    @State private var activeOverlay: ActiveKeyboardOverlay = .none
+    @State private var showDrawer: Bool = false
     @State private var showPairingSheet: Bool = false
     @State private var showSleepConfirm: Bool = false
-    @State private var probeMessage: String = ""
 
-    // Pinch-to-zoom & pan state for Metal video viewport
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var lastZoomScale: CGFloat = 1.0
-    @State private var panOffset: CGSize = .zero
-    @State private var lastPanOffset: CGSize = .zero
+    @State private var hudVisible: Bool = true
+    @State private var hudCollapsed: Bool = false
+    @State private var hudIdleTask: Task<Void, Never>?
 
-    private let shortcuts: [(label: String, key: String)] = [
-        ("Esc", "Esc"), ("Enter", "Enter"), ("退格", "Backspace"),
-        ("Tab", "Tab"), ("桌面", "Win+D"), ("切窗", "Alt+Tab"),
-        ("复制", "Ctrl+C"), ("粘贴", "Ctrl+V"), ("撤销", "Ctrl+Z"),
-        ("全选", "Ctrl+A"), ("关标签", "Ctrl+W"),
-        ("↑", "Up"), ("↓", "Down"), ("←", "Left"), ("→", "Right")
+    @State private var lastSeenPasteboardCount: Int = UIPasteboard.general.changeCount
+    @State private var showPastePromptBanner: Bool = false
+    @State private var pasteBannerTask: Task<Void, Never>?
+
+    private let portraitShortcuts: [(label: String, key: String)] = [
+        ("Esc", "esc"), ("Enter", "enter"), ("退格", "backspace"),
+        ("Tab", "tab"), ("桌面", "win+d"), ("切窗", "alt+tab"),
+        ("复制", "ctrl+c"), ("粘贴", "ctrl+v"), ("撤销", "ctrl+z"),
+        ("全选", "ctrl+a"), ("关标签", "ctrl+w"),
+        ("↑", "up"), ("↓", "down"), ("←", "left"), ("→", "right")
     ]
 
     var body: some View {
         ZStack {
-            Color(red: 0.04, green: 0.05, blue: 0.07).ignoresSafeArea()
+            Color(red: 0.03, green: 0.04, blue: 0.06).ignoresSafeArea()
 
             if isLandscape {
                 landscapeLayout
             } else {
                 portraitLayout
             }
+
+            if showDrawer {
+                drawerOverlay
+            }
+
+            toastOverlay
         }
+        .statusBarHidden(isLandscape)
+        .persistentSystemOverlays(isLandscape ? .hidden : .automatic)
+        .defersSystemGestures(on: isLandscape ? .all : [])
         .onAppear {
-            discovery.discoverHosts(cachedIP: hostIP, httpPort: hostPort)
-            let cleanIP = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanPin = pinCode.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleanIP.isEmpty || cleanPin.count != 6 {
-                showPairingSheet = true
+            isLandscape = settings.defaultLandscape
+            applyOrientationLock(landscape: isLandscape)
+            rtc.updateKeepScreenAwake(settings.keepScreenAwake)
+            wakeHud()
+
+            if settings.lanHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                discovery.discoverHosts(cachedIP: "", httpPort: settings.lanPort)
+            }
+
+            if settings.hasAnyConfiguredEndpoint {
+                rtc.smartConnect(settings: settings, discovery: discovery)
             } else {
-                rtc.connect(host: cleanIP, port: hostPort, pin: cleanPin)
+                showPairingSheet = true
             }
         }
         .onChange(of: discovery.hosts) { hosts in
             if let first = hosts.first {
-                if hostIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    hostIP = first.primaryIP
-                    hostPort = first.httpPort
+                if settings.lanHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    settings.lanHost = first.primaryIP
+                    settings.lanPort = first.httpPort
                 }
                 if !first.macAddress.isEmpty {
-                    hostMAC = first.macAddress
+                    settings.hostMAC = first.macAddress
                 }
             }
+        }
+        .onChange(of: settings.keepScreenAwake) { enabled in
+            rtc.updateKeepScreenAwake(enabled)
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                rtc.reconnectIfNeeded()
+                rtc.reconnectIfNeeded(settings: settings, discovery: discovery)
+                if rtc.isConnected {
+                    rtc.requestIDR()
+                }
+                checkClipboardPromptOnForeground()
+            } else if phase == .background {
+                UIApplication.shared.isIdleTimerDisabled = false
+                if isDragging {
+                    isDragging = false
+                    rtc.sendMouseButton("left", action: "up")
+                }
             }
         }
         .sheet(isPresented: $showPairingSheet) {
-            pairingSheet
+            PairingSettingsView(settings: settings, discovery: discovery, rtc: rtc)
         }
         .alert("确认让电脑立即进入睡眠状态？", isPresented: $showSleepConfirm) {
             Button("立即睡眠", role: .destructive) {
@@ -118,12 +116,287 @@ struct BedsideControlView: View {
         }
     }
 
+    // MARK: - Landscape Fullscreen Layout
+
+    private var landscapeLayout: some View {
+        ZStack {
+            RemoteStageView(
+                track: rtc.remoteVideoTrack,
+                desktopSize: rtc.desktopSize,
+                fillMode: settings.fillMode,
+                touchMode: settings.touchMode,
+                sensitivity: CGFloat(settings.sensitivity),
+                reverseScroll: settings.reverseScroll,
+                viewport: viewport,
+                isDraggingActive: $isDragging,
+                onMove: { dx, dy in rtc.sendMouseMove(dx: dx, dy: dy) },
+                onAbsoluteMouse: { nx, ny, btn, act in
+                    rtc.sendMouseAbsolute(nx: nx, ny: ny, button: btn, action: act)
+                },
+                onButton: { btn, act in rtc.sendMouseButton(btn, action: act) },
+                onScroll: { dy in rtc.sendScroll(dy: dy) },
+                onToast: { msg in rtc.showToast(msg) }
+            )
+            .ignoresSafeArea()
+            .overlay(
+                RoundedRectangle(cornerRadius: 0)
+                    .stroke(isDragging ? Color.blue.opacity(0.65) : Color.clear, lineWidth: 2)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            )
+
+            if !rtc.isConnected {
+                offlineStatusOverlay
+            }
+
+            if rtc.isConnected && !hudCollapsed && activeOverlay == .none && !showDrawer {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        ScrollRailView(reverseScroll: settings.reverseScroll) { dy in
+                            rtc.sendScroll(dy: dy)
+                        }
+                        .frame(width: 26, height: 150)
+                        .padding(.trailing, 10)
+                        .opacity(hudVisible ? 0.92 : 0.35)
+                    }
+                    Spacer()
+                }
+            }
+
+            VStack(spacing: 0) {
+                if !hudCollapsed {
+                    topFloatingHud
+                        .padding(.top, 8)
+                        .opacity(hudVisible ? 1.0 : 0.25)
+                } else {
+                    HStack {
+                        Spacer()
+                        Button {
+                            hudCollapsed = false
+                            wakeHud()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(.white)
+                                .padding(10)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
+                        }
+                        .padding(.top, 10)
+                        .padding(.trailing, 12)
+                    }
+                }
+
+                if showPastePromptBanner && rtc.isConnected {
+                    pasteBannerView
+                        .padding(.top, 8)
+                }
+
+                Spacer()
+
+                if activeOverlay == .nativeIME {
+                    NativeInputBar(
+                        text: $inputText,
+                        isFocused: $isIMEFocused,
+                        realtimeTyping: $settings.realtimeTyping,
+                        onSendSmartText: { txt, forcePaste in
+                            rtc.sendSmartText(txt, forcePaste: forcePaste)
+                        },
+                        onSendUnicodeText: { txt in
+                            rtc.sendUnicodeText(txt)
+                        },
+                        onSendShortcut: { key in
+                            rtc.sendShortcut(key)
+                        },
+                        onPasteClipboard: {
+                            rtc.pushClipboardToPC(paste: true)
+                        },
+                        onSwitchToPCKeyboard: {
+                            isIMEFocused = false
+                            activeOverlay = .pcKeyboard
+                        },
+                        onClose: {
+                            isIMEFocused = false
+                            activeOverlay = .none
+                        }
+                    )
+                    .padding(.bottom, max(0, keyboardObserver.keyboardHeight))
+                } else if activeOverlay == .pcKeyboard {
+                    VirtualKeyboardView(
+                        onSendUnicode: { txt in rtc.sendUnicodeText(txt) },
+                        onSendShortcut: { key in rtc.sendShortcut(key) },
+                        onSwitchToIME: {
+                            activeOverlay = .nativeIME
+                            isIMEFocused = true
+                        },
+                        onClose: {
+                            activeOverlay = .none
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private var topFloatingHud: some View {
+        HStack(spacing: 6) {
+            Button {
+                wakeHud()
+                if rtc.isConnected {
+                    closeOverlays()
+                    showDrawer = true
+                } else {
+                    rtc.smartConnect(settings: settings, discovery: discovery)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(rtc.isConnected ? Color.green : (rtc.isConnecting || rtc.isWakingPC ? Color.orange : Color.red))
+                        .frame(width: 7, height: 7)
+                    if rtc.isConnected {
+                        Text("\(rtc.activeRoute.rawValue) · \(rtc.rttMs)ms")
+                    } else {
+                        Text(rtc.statusText)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+            }
+
+            if viewport.zoomScale > 1.03 {
+                Button("\(String(format: "%.1fx", viewport.zoomScale)) ↺") {
+                    wakeHud()
+                    viewport.resetZoom()
+                }
+                .hudChipStyle()
+            }
+
+            Button(settings.touchMode.hudTitle) {
+                wakeHud()
+                settings.touchMode = (settings.touchMode == .direct) ? .touchpad : .direct
+                rtc.showToast(settings.touchMode == .direct ? "已切直点模式：指哪点哪" : "已切触控板模式：单指滑光标")
+            }
+            .hudChipStyle(highlighted: settings.touchMode == .direct)
+
+            Button {
+                wakeHud()
+                rtc.pushClipboardToPC(paste: true)
+            } label: {
+                Text("📋 粘贴")
+            }
+            .hudChipStyle()
+
+            Button(rtc.blackoutEnabled ? "🌙 黑幕" : "🌙") {
+                wakeHud()
+                rtc.toggleBlackout()
+            }
+            .hudChipStyle(highlighted: rtc.blackoutEnabled, highlightColor: .indigo)
+
+            Button("🎯 找鼠标") {
+                wakeHud()
+                viewport.findCursorCenter()
+            }
+            .hudChipStyle()
+
+            Button("⌨️ 键盘") {
+                wakeHud()
+                toggleSmartKeyboard()
+            }
+            .hudChipStyle(highlighted: activeOverlay != .none)
+
+            Button {
+                wakeHud()
+                let next = !showDrawer
+                closeOverlays()
+                showDrawer = next
+            } label: {
+                Image(systemName: "gearshape.fill")
+            }
+            .hudChipStyle()
+
+            Button {
+                closeOverlays()
+                hudCollapsed = true
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .hudChipStyle()
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundColor(.white)
+        .padding(.horizontal, 10)
+    }
+
+    // MARK: - Portrait Bedside Layout
+
     private var portraitLayout: some View {
         VStack(spacing: 0) {
-            videoViewport
-                .frame(maxHeight: UIScreen.main.bounds.height * 0.38)
+            ZStack {
+                RemoteStageView(
+                    track: rtc.remoteVideoTrack,
+                    desktopSize: rtc.desktopSize,
+                    fillMode: settings.fillMode,
+                    touchMode: settings.touchMode,
+                    sensitivity: CGFloat(settings.sensitivity),
+                    reverseScroll: settings.reverseScroll,
+                    viewport: viewport,
+                    isDraggingActive: $isDragging,
+                    onMove: { dx, dy in rtc.sendMouseMove(dx: dx, dy: dy) },
+                    onAbsoluteMouse: { nx, ny, btn, act in
+                        rtc.sendMouseAbsolute(nx: nx, ny: ny, button: btn, action: act)
+                    },
+                    onButton: { btn, act in rtc.sendMouseButton(btn, action: act) },
+                    onScroll: { dy in rtc.sendScroll(dy: dy) },
+                    onToast: { msg in rtc.showToast(msg) }
+                )
 
-            thumbToolbar
+                if !rtc.isConnected {
+                    offlineStatusOverlay
+                }
+
+                VStack {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(rtc.isConnected ? Color.green : Color.red)
+                                .frame(width: 7, height: 7)
+                            Text(rtc.isConnected ? "\(rtc.activeRoute.rawValue) · \(rtc.rttMs)ms · \(rtc.fps)fps" : rtc.statusText)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Capsule())
+
+                        Spacer()
+
+                        Button {
+                            toggleOrientation()
+                        } label: {
+                            Image(systemName: "rectangle.landscape")
+                        }
+                        .hudChipStyle()
+
+                        Button {
+                            closeOverlays()
+                            showDrawer = true
+                        } label: {
+                            Image(systemName: "gearshape.fill")
+                        }
+                        .hudChipStyle()
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundColor(.white)
+                    .padding(8)
+                    Spacer()
+                }
+            }
+            .frame(maxHeight: UIScreen.main.bounds.height * 0.38)
+
+            portraitToolbar
 
             VStack(spacing: 8) {
                 ZStack {
@@ -150,6 +423,8 @@ struct BedsideControlView: View {
                     .allowsHitTesting(false)
 
                     TouchpadGestureView(
+                        sensitivity: CGFloat(settings.sensitivity),
+                        reverseScroll: settings.reverseScroll,
                         onMove: { dx, dy in rtc.sendMouseMove(dx: dx, dy: dy) },
                         onButton: { btn, act in rtc.sendMouseButton(btn, action: act) },
                         onScroll: { dy in rtc.sendScroll(dy: dy) },
@@ -169,212 +444,7 @@ struct BedsideControlView: View {
         }
     }
 
-    private var landscapeLayout: some View {
-        ZStack(alignment: .bottomTrailing) {
-            videoViewport
-                .ignoresSafeArea()
-
-            if showLandscapePad {
-                TouchpadGestureView(
-                    onMove: { dx, dy in rtc.sendMouseMove(dx: dx, dy: dy) },
-                    onButton: { btn, act in rtc.sendMouseButton(btn, action: act) },
-                    onScroll: { dy in rtc.sendScroll(dy: dy) },
-                    isDraggingActive: $isDragging
-                )
-                .background(Color.black.opacity(0.08))
-            }
-
-            HStack(spacing: 8) {
-                Button(showLandscapePad ? "隐藏触控叠层" : "触控叠层") {
-                    showLandscapePad.toggle()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(showLandscapePad ? .blue : .gray.opacity(0.5))
-
-                Button(rtc.blackoutEnabled ? "🌙 黑幕已开" : "🌙 黑幕") {
-                    rtc.toggleBlackout()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(rtc.blackoutEnabled ? .indigo : .gray.opacity(0.5))
-            }
-            .font(.caption)
-            .padding(14)
-        }
-    }
-
-    private var videoViewport: some View {
-        ZStack {
-            Color.black
-
-            MetalVideoView(track: rtc.remoteVideoTrack)
-                .scaleEffect(zoomScale)
-                .offset(panOffset)
-                .gesture(
-                    MagnificationGesture()
-                        .onChanged { val in
-                            zoomScale = min(4.0, max(1.0, lastZoomScale * val))
-                        }
-                        .onEnded { _ in
-                            if zoomScale <= 1.03 {
-                                zoomScale = 1.0
-                                panOffset = .zero
-                                lastPanOffset = .zero
-                            }
-                            lastZoomScale = zoomScale
-                        }
-                )
-                .simultaneousGesture(
-                    DragGesture()
-                        .onChanged { val in
-                            guard zoomScale > 1.02 else { return }
-                            panOffset = CGSize(
-                                width: lastPanOffset.width + val.translation.width,
-                                height: lastPanOffset.height + val.translation.height
-                            )
-                        }
-                        .onEnded { _ in
-                            lastPanOffset = panOffset
-                        }
-                )
-                .onTapGesture(count: 2) {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        zoomScale = 1.0
-                        lastZoomScale = 1.0
-                        panOffset = .zero
-                        lastPanOffset = .zero
-                    }
-                }
-
-            if !rtc.isConnected {
-                VStack(spacing: 10) {
-                    if rtc.isConnecting {
-                        ProgressView()
-                            .tint(.white)
-                    }
-                    Text(rtc.statusText)
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-
-                    if !rtc.errorMessage.isEmpty {
-                        Text(rtc.errorMessage)
-                            .font(.caption2)
-                            .foregroundColor(Color(red: 1.0, green: 0.65, blue: 0.65))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 18)
-                    } else if !hostIP.isEmpty {
-                        Text("目标主机: \(hostIP):\(hostPort)")
-                            .font(.caption2)
-                            .foregroundColor(.gray)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button("🔄 立即重连") {
-                            rtc.connect(host: hostIP, port: hostPort, pin: pinCode)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.blue)
-                        .disabled(hostIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pinCode.trimmingCharacters(in: .whitespacesAndNewlines).count != 6)
-
-                        Button("🔍 扫描/配对") {
-                            discovery.discoverHosts(cachedIP: hostIP, httpPort: hostPort)
-                            showPairingSheet = true
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-
-                        if !hostMAC.isEmpty {
-                            Button("⚡ 唤醒") {
-                                discovery.wakeComputer(mac: hostMAC, pcIP: hostIP, n1IP: n1IP, pin: pinCode)
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.orange)
-                        }
-                    }
-                    .font(.caption)
-                }
-                .padding(14)
-                .background(Color.black.opacity(0.65))
-                .cornerRadius(14)
-            }
-
-            VStack {
-                HStack(spacing: 6) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(rtc.isConnected ? Color.green : Color.red)
-                            .frame(width: 7, height: 7)
-                        Text(rtc.statusText)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Capsule())
-
-                    Spacer()
-
-                    if rtc.isConnected {
-                        Text("\(rtc.rttMs)ms · \(rtc.fps)fps · \(String(format: "%.1f", rtc.bitrateMbps))M")
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
-                    }
-
-                    if zoomScale > 1.03 {
-                        Button("\(String(format: "%.1fx", zoomScale))") {
-                            zoomScale = 1.0
-                            lastZoomScale = 1.0
-                            panOffset = .zero
-                            lastPanOffset = .zero
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.65))
-                        .clipShape(Capsule())
-                    }
-
-                    Button {
-                        rtc.connect(host: hostIP, port: hostPort, pin: pinCode)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.65))
-                    .clipShape(Capsule())
-
-                    Button {
-                        toggleOrientation()
-                    } label: {
-                        Image(systemName: isLandscape ? "rectangle.portrait" : "rectangle.landscape")
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.65))
-                    .clipShape(Capsule())
-
-                    Button {
-                        discovery.discoverHosts(cachedIP: hostIP, httpPort: hostPort)
-                        showPairingSheet = true
-                    } label: {
-                        Image(systemName: "gearshape.fill")
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.65))
-                    .clipShape(Capsule())
-                }
-                .font(.caption2)
-                .foregroundColor(.white)
-                .padding(.horizontal, 8)
-                .padding(.top, 8)
-
-                Spacer()
-            }
-        }
-    }
-
-    private var thumbToolbar: some View {
+    private var portraitToolbar: some View {
         VStack(spacing: 7) {
             HStack(spacing: 6) {
                 TextField("输入中文或英文直接上屏...", text: $inputText)
@@ -384,19 +454,38 @@ struct BedsideControlView: View {
                     .background(Color(white: 0.13))
                     .cornerRadius(9)
                     .submitLabel(.send)
-                    .onSubmit(sendInputText)
+                    .onSubmit {
+                        let clean = inputText
+                        guard !clean.isEmpty else { return }
+                        rtc.sendSmartText(clean, forcePaste: false)
+                        inputText = ""
+                    }
 
-                Button("上屏", action: sendInputText)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(Color.blue)
-                    .foregroundColor(.white)
-                    .cornerRadius(9)
+                Button("上屏") {
+                    let clean = inputText
+                    guard !clean.isEmpty else { return }
+                    rtc.sendSmartText(clean, forcePaste: false)
+                    inputText = ""
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(Color.blue)
+                .foregroundColor(.white)
+                .cornerRadius(9)
 
-                Button(rtc.blackoutEnabled ? "🌙 黑幕开" : "🌙 黑幕") {
+                Button("📋") {
+                    rtc.pushClipboardToPC(paste: true)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(Color(white: 0.15))
+                .foregroundColor(.white)
+                .cornerRadius(9)
+
+                Button(rtc.blackoutEnabled ? "🌙 开" : "🌙") {
                     rtc.toggleBlackout()
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 7)
                 .background(rtc.blackoutEnabled ? Color.indigo : Color(white: 0.15))
                 .foregroundColor(.white)
@@ -407,14 +496,15 @@ struct BedsideControlView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     quickChip("⚡ 唤醒", tint: .orange) {
-                        discovery.wakeComputer(mac: hostMAC, pcIP: hostIP, n1IP: n1IP, pin: pinCode)
+                        rtc.wakeAndConnect(settings: settings, discovery: discovery)
                     }
+                    quickChip("📥 取剪贴板") { rtc.pullClipboardFromPC() }
                     quickChip("静音") { rtc.sendSystemCommand("vol_mute") }
                     quickChip("音量-") { rtc.sendSystemCommand("vol_down") }
                     quickChip("音量+") { rtc.sendSystemCommand("vol_up") }
                     quickChip("睡眠", tint: .red) { showSleepConfirm = true }
 
-                    ForEach(shortcuts, id: \.key) { item in
+                    ForEach(portraitShortcuts, id: \.key) { item in
                         quickChip(item.label) {
                             rtc.sendShortcut(item.key)
                         }
@@ -426,6 +516,151 @@ struct BedsideControlView: View {
         .padding(.vertical, 8)
         .background(Color(white: 0.08))
     }
+
+    // MARK: - Overlays
+
+    private var offlineStatusOverlay: some View {
+        VStack(spacing: 10) {
+            if rtc.isConnecting || rtc.isWakingPC {
+                ProgressView()
+                    .tint(.white)
+            }
+
+            Text(rtc.isWakingPC ? "正在远程开机..." : rtc.statusText)
+                .font(.subheadline.bold())
+                .foregroundColor(.white)
+
+            if rtc.isWakingPC && !rtc.wakeProgressText.isEmpty {
+                Text(rtc.wakeProgressText)
+                    .font(.caption2)
+                    .foregroundColor(Color(red: 0.65, green: 0.85, blue: 1.0))
+                    .multilineTextAlignment(.center)
+            } else if !rtc.errorMessage.isEmpty {
+                Text(rtc.errorMessage)
+                    .font(.caption2)
+                    .foregroundColor(Color(red: 1.0, green: 0.65, blue: 0.65))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            } else if rtc.pcOfflineViaGateway {
+                Text("N1 网关在线，家里的 Windows 电脑当前处于关机或睡眠状态")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            } else if !rtc.activeEndpointURL.isEmpty {
+                Text("目标入口: \(rtc.activeEndpointURL)")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+            }
+
+            HStack(spacing: 10) {
+                if rtc.pcOfflineViaGateway || !settings.hostMAC.isEmpty || settings.wanBaseURL != nil {
+                    Button(rtc.isWakingPC ? "等待开机中..." : "⚡ 一键远程开机") {
+                        rtc.wakeAndConnect(settings: settings, discovery: discovery)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(rtc.isWakingPC)
+                }
+
+                Button("🔄 立即重连") {
+                    rtc.smartConnect(settings: settings, discovery: discovery)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .disabled(!settings.hasAnyConfiguredEndpoint || rtc.isWakingPC)
+
+                Button("⚙️ 连接设置") {
+                    showPairingSheet = true
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+            .font(.caption)
+        }
+        .padding(18)
+        .frame(maxWidth: 420)
+        .background(Color.black.opacity(0.75))
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .padding(.horizontal, 20)
+    }
+
+    private var drawerOverlay: some View {
+        ZStack(alignment: .trailing) {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    showDrawer = false
+                }
+
+            ControlDrawerView(
+                rtc: rtc,
+                settings: settings,
+                viewport: viewport,
+                isLandscape: isLandscape,
+                onToggleOrientation: { toggleOrientation() },
+                onOpenPairing: { showPairingSheet = true },
+                onReconnect: { rtc.smartConnect(settings: settings, discovery: discovery) },
+                onWake: { rtc.wakeAndConnect(settings: settings, discovery: discovery) },
+                onRequestSleep: { showSleepConfirm = true },
+                onClose: { showDrawer = false }
+            )
+            .ignoresSafeArea(edges: .vertical)
+        }
+    }
+
+    private var pasteBannerView: some View {
+        HStack(spacing: 8) {
+            Button {
+                showPastePromptBanner = false
+                pasteBannerTask?.cancel()
+                rtc.pushClipboardToPC(paste: true)
+            } label: {
+                Text("📋 检测到新剪贴板，点此粘贴到电脑")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.blue.opacity(0.92))
+                    .clipShape(Capsule())
+            }
+
+            Button {
+                showPastePromptBanner = false
+                pasteBannerTask?.cancel()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundColor(.white.opacity(0.75))
+            }
+        }
+        .shadow(radius: 6)
+    }
+
+    @ViewBuilder
+    private var toastOverlay: some View {
+        if let msg = rtc.toastMessage, !msg.isEmpty {
+            VStack {
+                Spacer()
+                Text(msg)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.82))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1)
+                    )
+                    .padding(.bottom, activeOverlay == .none ? 26 : 190)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: - Helpers
 
     private func quickChip(_ title: String, tint: Color? = nil, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
@@ -452,134 +687,76 @@ struct BedsideControlView: View {
         }
     }
 
-    private func sendInputText() {
-        guard !inputText.isEmpty else { return }
-        rtc.sendUnicodeText(inputText)
-        inputText = ""
+    private func toggleSmartKeyboard() {
+        if activeOverlay != .none {
+            isIMEFocused = false
+            activeOverlay = .none
+        } else {
+            showDrawer = false
+            activeOverlay = .nativeIME
+            isIMEFocused = true
+        }
+    }
+
+    private func closeOverlays() {
+        showDrawer = false
+        isIMEFocused = false
+        activeOverlay = .none
+    }
+
+    private func wakeHud() {
+        hudVisible = true
+        hudIdleTask?.cancel()
+        hudIdleTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_200_000_000)
+            guard !Task.isCancelled else { return }
+            if !showDrawer && activeOverlay == .none && !showPairingSheet {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    hudVisible = false
+                }
+            }
+        }
+    }
+
+    private func checkClipboardPromptOnForeground() {
+        let currentCount = UIPasteboard.general.changeCount
+        guard currentCount != lastSeenPasteboardCount else { return }
+        lastSeenPasteboardCount = currentCount
+        guard settings.smartClipboardPrompt, rtc.isConnected, UIPasteboard.general.hasStrings else { return }
+
+        pasteBannerTask?.cancel()
+        showPastePromptBanner = true
+        pasteBannerTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            showPastePromptBanner = false
+        }
     }
 
     private func toggleOrientation() {
         isLandscape.toggle()
-        let mask: UIInterfaceOrientationMask = isLandscape ? .landscapeRight : .portrait
+        applyOrientationLock(landscape: isLandscape)
+    }
+
+    private func applyOrientationLock(landscape: Bool) {
+        let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
         AppOrientationDelegate.orientationLock = mask
         guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
         windowScene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
         windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
+}
 
-    private var pairingSheet: some View {
-        NavigationView {
-            Form {
-                Section("局域网主机自动发现 (UDP + Wi-Fi 网段扫描)") {
-                    Button {
-                        discovery.discoverHosts(cachedIP: hostIP, httpPort: hostPort)
-                    } label: {
-                        HStack {
-                            Text(discovery.isScanning ? "正在扫描同 Wi-Fi 电脑..." : "重新扫描同 Wi-Fi 电脑")
-                            Spacer()
-                            if discovery.isScanning { ProgressView() }
-                        }
-                    }
-
-                    if !discovery.scanStatusText.isEmpty {
-                        Text(discovery.scanStatusText)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    ForEach(discovery.hosts) { h in
-                        Button {
-                            hostIP = h.primaryIP
-                            hostPort = h.httpPort
-                            if !h.macAddress.isEmpty { hostMAC = h.macAddress }
-                            probeMessage = "已选中 \(h.hostname) (\(h.primaryIP):\(h.httpPort))"
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(h.hostname) (\(h.primaryIP):\(h.httpPort))")
-                                        .foregroundColor(.primary)
-                                    if !h.macAddress.isEmpty {
-                                        Text("MAC: \(h.macAddress)")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                if hostIP == h.primaryIP {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundColor(.green)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("配对连接参数") {
-                    TextField("电脑局域网 IP (如 192.168.1.7)", text: $hostIP)
-                        .keyboardType(.decimalPad)
-                        .autocorrectionDisabled()
-                    TextField("6 位配对 PIN 码", text: $pinCode)
-                        .keyboardType(.numberPad)
-                    TextField("电脑物理网卡 MAC (自动学习)", text: $hostMAC)
-                        .autocorrectionDisabled()
-                    TextField("可选: N1 盒子 IP (留空则纯本机 WoL)", text: $n1IP)
-                        .keyboardType(.decimalPad)
-                }
-
-                Section {
-                    Button("立即连接桌面") {
-                        hostIP = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
-                        pinCode = pinCode.trimmingCharacters(in: .whitespacesAndNewlines)
-                        hostMAC = hostMAC.trimmingCharacters(in: .whitespacesAndNewlines)
-                        n1IP = n1IP.trimmingCharacters(in: .whitespacesAndNewlines)
-                        showPairingSheet = false
-                        rtc.connect(host: hostIP, port: hostPort, pin: pinCode)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .foregroundColor(.blue)
-
-                    Button("测试网络连通性 (/api/health)") {
-                        probeMessage = "正在测试连通性..."
-                        Task {
-                            let res = await discovery.probeHost(ip: hostIP, port: hostPort)
-                            probeMessage = res.message
-                            if let h = res.host, !h.macAddress.isEmpty {
-                                hostMAC = h.macAddress
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .foregroundColor(.teal)
-
-                    Button("⚡ 发送 Wake-on-LAN 唤醒电脑") {
-                        discovery.wakeComputer(mac: hostMAC, pcIP: hostIP, n1IP: n1IP, pin: pinCode)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .foregroundColor(.orange)
-
-                    if !probeMessage.isEmpty {
-                        Text(probeMessage)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    if !discovery.wakeStatusMessage.isEmpty {
-                        Text(discovery.wakeStatusMessage)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    if !rtc.errorMessage.isEmpty {
-                        Text(rtc.errorMessage)
-                            .font(.caption)
-                            .foregroundColor(.red)
-                    }
-                }
-            }
-            .navigationTitle("ZeroDesk 配对设置")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showPairingSheet = false }
-                }
-            }
-        }
+private extension View {
+    func hudChipStyle(highlighted: Bool = false, highlightColor: Color = .blue) -> some View {
+        self
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(highlighted ? highlightColor.opacity(0.85) : Color.black.opacity(0.55))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.white.opacity(highlighted ? 0.35 : 0.14), lineWidth: 1)
+            )
     }
 }

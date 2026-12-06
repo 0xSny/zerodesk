@@ -42,6 +42,31 @@ private struct HealthProbeReply: Decodable {
     }
 }
 
+struct GatewayStatusReply: Decodable {
+    let gateway: String?
+    let pcOnline: Bool
+    let targetURL: String?
+    let macAddress: String?
+    let requirePassword: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case gateway
+        case pcOnline = "pc_online"
+        case targetURL = "target_url"
+        case macAddress = "mac_address"
+        case requirePassword = "require_password"
+    }
+}
+
+struct GatewayProbeResult {
+    let reachable: Bool
+    let pcOnline: Bool
+    let isN1Gateway: Bool
+    let macAddress: String?
+    let requirePassword: Bool
+    let message: String
+}
+
 @MainActor
 final class DiscoveryAndWoL: ObservableObject {
     @Published var hosts: [DiscoveredHost] = []
@@ -64,7 +89,6 @@ final class DiscoveryAndWoL: ObservableObject {
             let subnetInfo = self.getLocalWiFiSubnet()
             let bcastIP = subnetInfo?.broadcast ?? "255.255.255.255"
 
-            // Run UDP discovery + HTTP /24 subnet scan in parallel (HTTP scan works even without multicast entitlement)
             async let udpTask = self.performUDPDiscovery(
                 subnetBroadcast: bcastIP,
                 cachedIP: cleanCached,
@@ -98,13 +122,16 @@ final class DiscoveryAndWoL: ObservableObject {
         }
     }
 
-    func probeHost(ip: String, port: Int) async -> (ok: Bool, message: String, host: DiscoveredHost?) {
+    func probeHost(ip: String, port: Int, timeout: TimeInterval = 2.0) async -> (ok: Bool, message: String, host: DiscoveredHost?) {
         let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanIP.isEmpty, let url = URL(string: "http://\(cleanIP):\(port)/api/health") else {
+        guard !cleanIP.isEmpty,
+              let base = URLNormalizer.normalizeBaseURL(cleanIP, defaultPort: port > 0 ? port : 9527),
+              let url = URL(string: "\(base)/api/health") else {
             return (false, "IP 或端口格式无效", nil)
         }
-        var req = URLRequest(url: url, timeoutInterval: 2.0)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -123,11 +150,118 @@ final class DiscoveryAndWoL: ObservableObject {
                     httpPort: decoded.httpPort ?? port,
                     discoveryPort: decoded.discoveryPort ?? 9528
                 )
-                return (true, "连通正常：\(h.hostname) (\(cleanIP):\(port))", h)
+                return (true, "连通正常：\(h.hostname) (\(h.primaryIP):\(h.httpPort))", h)
             }
-            return (true, "端口可达：\(cleanIP):\(port)", nil)
+            return (true, "端口可达：\(base)", nil)
         } catch {
-            return (false, "无法访问 \(cleanIP):\(port)（\(error.localizedDescription)）", nil)
+            return (false, "无法访问 \(base)（\(error.localizedDescription)）", nil)
+        }
+    }
+
+    nonisolated func probeGatewayStatus(baseURL: String, timeout: TimeInterval = 2.5) async -> GatewayProbeResult {
+        guard let normalized = URLNormalizer.normalizeBaseURL(baseURL, defaultPort: nil),
+              let statusURL = URL(string: "\(normalized)/api/gateway/status") else {
+            return GatewayProbeResult(
+                reachable: false,
+                pcOnline: false,
+                isN1Gateway: false,
+                macAddress: nil,
+                requirePassword: false,
+                message: "公网地址格式无效"
+            )
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout + 0.5
+        cfg.waitsForConnectivity = false
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+
+        var req = URLRequest(url: statusURL, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+
+        if let (data, resp) = try? await session.data(for: req),
+           let http = resp as? HTTPURLResponse,
+           http.statusCode == 200,
+           let reply = try? JSONDecoder().decode(GatewayStatusReply.self, from: data),
+           reply.gateway == "zerodesk-n1" {
+            let statusDesc = reply.pcOnline ? "电脑在线" : "电脑已关机 / 睡眠（可一键唤醒）"
+            return GatewayProbeResult(
+                reachable: true,
+                pcOnline: reply.pcOnline,
+                isN1Gateway: true,
+                macAddress: reply.macAddress,
+                requirePassword: reply.requirePassword ?? false,
+                message: "N1 网关连通正常 · \(statusDesc)"
+            )
+        }
+
+        // Fallback: direct Windows host /api/health without N1 gateway
+        if let healthURL = URL(string: "\(normalized)/api/health") {
+            var hReq = URLRequest(url: healthURL, timeoutInterval: timeout)
+            hReq.httpMethod = "GET"
+            hReq.cachePolicy = .reloadIgnoringLocalCacheData
+
+            if let (data, resp) = try? await session.data(for: hReq),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(HealthProbeReply.self, from: data),
+               decoded.service == "zerodesk-host" {
+                return GatewayProbeResult(
+                    reachable: true,
+                    pcOnline: true,
+                    isN1Gateway: false,
+                    macAddress: decoded.macAddress,
+                    requirePassword: false,
+                    message: "电脑公网直连正常：\(decoded.hostname ?? normalized)"
+                )
+            }
+        }
+
+        return GatewayProbeResult(
+            reachable: false,
+            pcOnline: false,
+            isN1Gateway: false,
+            macAddress: nil,
+            requirePassword: false,
+            message: "无法连接到公网入口：\(normalized)"
+        )
+    }
+
+    nonisolated func triggerGatewayWoL(baseURL: String, pin: String, password: String) async -> (ok: Bool, statusCode: Int, message: String) {
+        guard let normalized = URLNormalizer.normalizeBaseURL(baseURL, defaultPort: nil),
+              let url = URL(string: "\(normalized)/api/wol") else {
+            return (false, 0, "网关地址无效")
+        }
+
+        var req = URLRequest(url: url, timeoutInterval: 4.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "pin": pin.trimmingCharacters(in: .whitespacesAndNewlines),
+            "password": password
+        ])
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return (false, 0, "网关响应异常")
+            }
+            if (200...299).contains(http.statusCode) {
+                return (true, http.statusCode, "魔术包已由 N1 网关发出")
+            }
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if http.statusCode == 401 {
+                return (false, 401, "PIN 码或公网访问口令错误")
+            }
+            if http.statusCode == 429 {
+                return (false, 429, "尝试次数过多，请 5 分钟后再试")
+            }
+            return (false, http.statusCode, "唤醒失败 (\(http.statusCode)): \(body)")
+        } catch {
+            return (false, 0, "请求网关失败：\(error.localizedDescription)")
         }
     }
 
@@ -300,40 +434,61 @@ final class DiscoveryAndWoL: ObservableObject {
                 return out
             }
             found.append(contentsOf: batchResults)
-            if !found.isEmpty && cachedIP.isEmpty == false && found.contains(where: { $0.primaryIP == cachedIP }) {
+            if !found.isEmpty && !cachedIP.isEmpty && found.contains(where: { $0.primaryIP == cachedIP }) {
                 break
             }
         }
         return found
     }
 
-    /// Dual-channel Wake-on-LAN:
-    /// 1) Direct UDP magic packet from iPhone over local Wi-Fi (255.255.255.255:9 & subnet broadcast)
-    /// 2) Optional N1 box HTTP WoL relay (:9529/api/wol) when configured
-    func wakeComputer(mac: String, pcIP: String, n1IP: String, pin: String) {
+    func wakeComputer(mac: String, pcIP: String, n1IP: String, wanURL: String = "", pin: String, password: String = "") {
         let trimmedMAC = mac.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedMAC.isEmpty else {
-            wakeStatusMessage = "缺少电脑网卡 MAC 地址，请先连接一次自动学习或手动填写"
+        let trimmedN1 = n1IP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWAN = wanURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !trimmedMAC.isEmpty || !trimmedN1.isEmpty || !trimmedWAN.isEmpty else {
+            wakeStatusMessage = "缺少 MAC 地址或 N1 网关地址，无法唤醒"
             return
         }
 
         wakeStatusMessage = "正在发送唤醒指令..."
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let udpOK = self?.sendMagicPacket(macString: trimmedMAC, pcIP: pcIP) ?? false
-            var n1OK = false
-            let trimmedN1 = n1IP.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedN1.isEmpty {
-                n1OK = self?.triggerN1WoL(n1IP: trimmedN1, pin: pin) ?? false
+        Task { [weak self] in
+            guard let self else { return }
+
+            var udpOK = false
+            if !trimmedMAC.isEmpty {
+                udpOK = await withCheckedContinuation { cont in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        cont.resume(returning: self.sendMagicPacket(macString: trimmedMAC, pcIP: pcIP))
+                    }
+                }
             }
 
-            DispatchQueue.main.async {
-                if udpOK || n1OK {
-                    self?.wakeStatusMessage = n1OK
-                        ? "已通过本机与 N1 双通道发送唤醒魔术包"
-                        : "已发送局域网 Wake-on-LAN 魔术包，等待电脑唤醒..."
-                } else {
-                    self?.wakeStatusMessage = "魔术包发送失败，请检查 MAC 格式（如 E8:9C:25:9A:80:A0）"
+            var gatewayOK = false
+            var gatewayMsg = ""
+            if let wanBase = URLNormalizer.normalizeBaseURL(trimmedWAN, defaultPort: nil) {
+                let res = await self.triggerGatewayWoL(baseURL: wanBase, pin: pin, password: password)
+                gatewayOK = res.ok
+                gatewayMsg = res.message
+            }
+            if !gatewayOK, let n1Base = URLNormalizer.normalizeBaseURL(trimmedN1, defaultPort: 9529) {
+                let res = await self.triggerGatewayWoL(baseURL: n1Base, pin: pin, password: password)
+                gatewayOK = res.ok
+                if gatewayMsg.isEmpty || res.ok {
+                    gatewayMsg = res.message
                 }
+            }
+
+            if udpOK && gatewayOK {
+                self.wakeStatusMessage = "已通过本机与 N1 网关双通道发送唤醒魔术包"
+            } else if gatewayOK {
+                self.wakeStatusMessage = gatewayMsg
+            } else if udpOK {
+                self.wakeStatusMessage = "已发送局域网 Wake-on-LAN 魔术包，等待电脑唤醒..."
+            } else if !gatewayMsg.isEmpty {
+                self.wakeStatusMessage = gatewayMsg
+            } else {
+                self.wakeStatusMessage = "魔术包发送失败，请检查 MAC 格式或网关配置"
             }
         }
     }
@@ -351,7 +506,7 @@ final class DiscoveryAndWoL: ObservableObject {
         return bytes
     }
 
-    private nonisolated func sendMagicPacket(macString: String, pcIP: String) -> Bool {
+    nonisolated func sendMagicPacket(macString: String, pcIP: String) -> Bool {
         guard let macBytes = parseMAC(macString) else { return false }
 
         var packet = [UInt8](repeating: 0xFF, count: 6)
@@ -395,24 +550,5 @@ final class DiscoveryAndWoL: ObservableObject {
             }
         }
         return sentAny
-    }
-
-    private nonisolated func triggerN1WoL(n1IP: String, pin: String) -> Bool {
-        guard let url = URL(string: "http://\(n1IP):9529/api/wol") else { return false }
-        var req = URLRequest(url: url, timeoutInterval: 2.0)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["pin": pin])
-
-        let sem = DispatchSemaphore(value: 0)
-        var ok = false
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                ok = true
-            }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 2.2)
-        return ok
     }
 }

@@ -14,10 +14,10 @@ struct BedsideControlView: View {
     @StateObject private var rtc = WebRTCManager()
     @StateObject private var discovery = DiscoveryAndWoL()
     @StateObject private var viewport = ViewportController()
-    @StateObject private var keyboardObserver = KeyboardObserver()
 
     @State private var inputText: String = ""
     @State private var isIMEFocused: Bool = false
+    @State private var switchingToPCKeyboard: Bool = false
     @State private var isDragging: Bool = false
     @State private var isLandscape: Bool = true
     @State private var activeOverlay: ActiveKeyboardOverlay = .none
@@ -120,215 +120,250 @@ struct BedsideControlView: View {
 
     private var landscapeLayout: some View {
         ZStack {
-            RemoteStageView(
-                track: rtc.remoteVideoTrack,
-                desktopSize: rtc.desktopSize,
-                fillMode: settings.fillMode,
-                touchMode: settings.touchMode,
-                sensitivity: CGFloat(settings.sensitivity),
-                reverseScroll: settings.reverseScroll,
-                viewport: viewport,
-                isDraggingActive: $isDragging,
-                onMove: { dx, dy in rtc.sendMouseMove(dx: dx, dy: dy) },
-                onAbsoluteMouse: { nx, ny, btn, act in
-                    rtc.sendMouseAbsolute(nx: nx, ny: ny, button: btn, action: act)
-                },
-                onButton: { btn, act in rtc.sendMouseButton(btn, action: act) },
-                onScroll: { dy in rtc.sendScroll(dy: dy) },
-                onToast: { msg in rtc.showToast(msg) }
-            )
-            .ignoresSafeArea()
-            .overlay(
-                RoundedRectangle(cornerRadius: 0)
-                    .stroke(isDragging ? Color.blue.opacity(0.65) : Color.clear, lineWidth: 2)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            )
+            // Layer 1: Fullscreen video & offline overlay (ignores screen edges AND keyboard)
+            ZStack {
+                RemoteStageView(
+                    track: rtc.remoteVideoTrack,
+                    desktopSize: rtc.desktopSize,
+                    fillMode: settings.fillMode,
+                    touchMode: settings.touchMode,
+                    sensitivity: CGFloat(settings.sensitivity),
+                    reverseScroll: settings.reverseScroll,
+                    viewport: viewport,
+                    isDraggingActive: $isDragging,
+                    onMove: { dx, dy in rtc.sendMouseMove(dx: dx, dy: dy) },
+                    onAbsoluteMouse: { nx, ny, btn, act in
+                        rtc.sendMouseAbsolute(nx: nx, ny: ny, button: btn, action: act)
+                    },
+                    onButton: { btn, act in rtc.sendMouseButton(btn, action: act) },
+                    onScroll: { dy in rtc.sendScroll(dy: dy) },
+                    onToast: { msg in rtc.showToast(msg) }
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 0)
+                        .stroke(isDragging ? Color.blue.opacity(0.65) : Color.clear, lineWidth: 2)
+                        .allowsHitTesting(false)
+                )
 
-            if !rtc.isConnected {
-                offlineStatusOverlay
-            }
-
-            if rtc.isConnected && !hudCollapsed && activeOverlay == .none && !showDrawer {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        ScrollRailView(reverseScroll: settings.reverseScroll) { dy in
-                            rtc.sendScroll(dy: dy)
-                        }
-                        .frame(width: 26, height: 150)
-                        .padding(.trailing, 10)
-                        .opacity(hudVisible ? 0.92 : 0.35)
-                    }
-                    Spacer()
+                if !rtc.isConnected {
+                    offlineStatusOverlay
                 }
             }
+            .ignoresSafeArea(.all)
 
-            VStack(spacing: 0) {
-                if !hudCollapsed {
-                    topFloatingHud
-                        .padding(.top, 8)
-                        .opacity(hudVisible ? 1.0 : 0.25)
-                } else {
-                    HStack {
+            // Layer 2: HUD & scroll rail (ignores keyboard so it never shifts or collides with NativeInputBar)
+            ZStack {
+                if rtc.isConnected && !hudCollapsed && activeOverlay == .none && !showDrawer {
+                    VStack {
                         Spacer()
-                        Button {
-                            hudCollapsed = false
-                            wakeHud()
-                        } label: {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.caption.weight(.bold))
-                                .foregroundColor(.white)
-                                .padding(10)
-                                .background(.ultraThinMaterial)
-                                .clipShape(Circle())
+                        HStack {
+                            Spacer()
+                            ScrollRailView(reverseScroll: settings.reverseScroll) { dy in
+                                rtc.sendScroll(dy: dy)
+                            }
+                            .frame(width: 26, height: 150)
+                            .padding(.trailing, 10)
+                            .opacity(hudVisible ? 0.92 : 0.35)
                         }
-                        .padding(.top, 10)
-                        .padding(.trailing, 12)
+                        Spacer()
                     }
                 }
 
-                if showPastePromptBanner && rtc.isConnected {
-                    pasteBannerView
-                        .padding(.top, 8)
+                VStack(spacing: 0) {
+                    if activeOverlay == .none {
+                        if !hudCollapsed {
+                            topFloatingHud
+                                .padding(.top, 8)
+                                .opacity(hudVisible ? 1.0 : 0.25)
+                        } else {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    hudCollapsed = false
+                                    wakeHud()
+                                } label: {
+                                    Image(systemName: "slider.horizontal.3")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(.white)
+                                        .padding(10)
+                                        .background(.ultraThinMaterial)
+                                        .clipShape(Circle())
+                                }
+                                .padding(.top, 10)
+                                .padding(.trailing, 12)
+                            }
+                        }
+                    }
+
+                    if showPastePromptBanner && rtc.isConnected {
+                        pasteBannerView
+                            .padding(.top, 8)
+                    }
+
+                    Spacer()
                 }
+            }
+            .ignoresSafeArea(.keyboard)
 
-                Spacer()
+            // Layer 3: Keyboard & IME bar (respects SwiftUI native keyboard avoidance cleanly)
+            if activeOverlay != .none {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
 
-                if activeOverlay == .nativeIME {
-                    NativeInputBar(
-                        text: $inputText,
-                        isFocused: $isIMEFocused,
-                        realtimeTyping: $settings.realtimeTyping,
-                        onSendSmartText: { txt, forcePaste in
-                            rtc.sendSmartText(txt, forcePaste: forcePaste)
-                        },
-                        onSendUnicodeText: { txt in
-                            rtc.sendUnicodeText(txt)
-                        },
-                        onSendShortcut: { key in
-                            rtc.sendShortcut(key)
-                        },
-                        onPasteClipboard: {
-                            rtc.pushClipboardToPC(paste: true)
-                        },
-                        onSwitchToPCKeyboard: {
-                            isIMEFocused = false
-                            activeOverlay = .pcKeyboard
-                        },
-                        onClose: {
-                            isIMEFocused = false
-                            activeOverlay = .none
-                        }
-                    )
-                    .padding(.bottom, max(0, keyboardObserver.keyboardHeight))
-                } else if activeOverlay == .pcKeyboard {
-                    VirtualKeyboardView(
-                        onSendUnicode: { txt in rtc.sendUnicodeText(txt) },
-                        onSendShortcut: { key in rtc.sendShortcut(key) },
-                        onSwitchToIME: {
-                            activeOverlay = .nativeIME
-                            isIMEFocused = true
-                        },
-                        onClose: {
-                            activeOverlay = .none
-                        }
-                    )
+                    if activeOverlay == .nativeIME {
+                        NativeInputBar(
+                            text: $inputText,
+                            isFocused: $isIMEFocused,
+                            realtimeTyping: $settings.realtimeTyping,
+                            isLandscape: true,
+                            onSendSmartText: { txt, forcePaste in
+                                rtc.sendSmartText(txt, forcePaste: forcePaste)
+                            },
+                            onSendUnicodeText: { txt in
+                                rtc.sendUnicodeText(txt)
+                            },
+                            onSendShortcut: { key in
+                                rtc.sendShortcut(key)
+                            },
+                            onPasteClipboard: {
+                                rtc.pushClipboardToPC(paste: true)
+                            },
+                            onSwitchToPCKeyboard: {
+                                switchingToPCKeyboard = true
+                                isIMEFocused = false
+                                activeOverlay = .pcKeyboard
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    switchingToPCKeyboard = false
+                                }
+                            },
+                            onClose: {
+                                isIMEFocused = false
+                                activeOverlay = .none
+                            },
+                            onDismissed: {
+                                if !switchingToPCKeyboard && activeOverlay == .nativeIME {
+                                    activeOverlay = .none
+                                }
+                            }
+                        )
+                    } else if activeOverlay == .pcKeyboard {
+                        VirtualKeyboardView(
+                            onSendUnicode: { txt in rtc.sendUnicodeText(txt) },
+                            onSendShortcut: { key in rtc.sendShortcut(key) },
+                            onSwitchToIME: {
+                                activeOverlay = .nativeIME
+                                isIMEFocused = true
+                            },
+                            onClose: {
+                                activeOverlay = .none
+                            }
+                        )
+                    }
                 }
             }
         }
     }
 
     private var topFloatingHud: some View {
-        HStack(spacing: 6) {
-            Button {
-                wakeHud()
-                if rtc.isConnected {
-                    closeOverlays()
-                    showDrawer = true
-                } else {
-                    rtc.smartConnect(settings: settings, discovery: discovery)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(rtc.isConnected ? Color.green : (rtc.isConnecting || rtc.isWakingPC ? Color.orange : Color.red))
-                        .frame(width: 7, height: 7)
-                    if rtc.isConnected {
-                        Text("\(rtc.activeRoute.rawValue) · \(rtc.rttMs)ms")
-                    } else {
-                        Text(rtc.statusText)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial)
-                .clipShape(Capsule())
-            }
-
-            if viewport.zoomScale > 1.03 {
-                Button("\(String(format: "%.1fx", viewport.zoomScale)) ↺") {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button {
                     wakeHud()
-                    viewport.resetZoom()
+                    if rtc.isConnected {
+                        closeOverlays()
+                        showDrawer = true
+                    } else {
+                        rtc.smartConnect(settings: settings, discovery: discovery)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(rtc.isConnected ? Color.green : (rtc.isConnecting || rtc.isWakingPC ? Color.orange : Color.red))
+                            .frame(width: 7, height: 7)
+                        if rtc.isConnected {
+                            Text("\(rtc.activeRoute.rawValue) · \(rtc.rttMs)ms")
+                        } else {
+                            Text(rtc.statusText)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial)
+                    .clipShape(Capsule())
+                }
+                .fixedSize()
+
+                if viewport.zoomScale > 1.03 {
+                    Button("\(String(format: "%.1fx", viewport.zoomScale)) ↺") {
+                        wakeHud()
+                        viewport.resetZoom()
+                    }
+                    .hudChipStyle()
+                    .fixedSize()
+                }
+
+                Button(settings.touchMode.hudTitle) {
+                    wakeHud()
+                    settings.touchMode = (settings.touchMode == .direct) ? .touchpad : .direct
+                    rtc.showToast(settings.touchMode == .direct ? "已切直点模式：指哪点哪" : "已切触控板模式：单指滑光标")
+                }
+                .hudChipStyle(highlighted: settings.touchMode == .direct)
+                .fixedSize()
+
+                Button {
+                    wakeHud()
+                    rtc.pushClipboardToPC(paste: true)
+                } label: {
+                    Text("📋 粘贴")
                 }
                 .hudChipStyle()
-            }
+                .fixedSize()
 
-            Button(settings.touchMode.hudTitle) {
-                wakeHud()
-                settings.touchMode = (settings.touchMode == .direct) ? .touchpad : .direct
-                rtc.showToast(settings.touchMode == .direct ? "已切直点模式：指哪点哪" : "已切触控板模式：单指滑光标")
-            }
-            .hudChipStyle(highlighted: settings.touchMode == .direct)
+                Button(rtc.blackoutEnabled ? "🌙 黑幕" : "🌙") {
+                    wakeHud()
+                    rtc.toggleBlackout()
+                }
+                .hudChipStyle(highlighted: rtc.blackoutEnabled, highlightColor: .indigo)
+                .fixedSize()
 
-            Button {
-                wakeHud()
-                rtc.pushClipboardToPC(paste: true)
-            } label: {
-                Text("📋 粘贴")
-            }
-            .hudChipStyle()
+                Button("🎯 找鼠标") {
+                    wakeHud()
+                    viewport.findCursorCenter()
+                }
+                .hudChipStyle()
+                .fixedSize()
 
-            Button(rtc.blackoutEnabled ? "🌙 黑幕" : "🌙") {
-                wakeHud()
-                rtc.toggleBlackout()
-            }
-            .hudChipStyle(highlighted: rtc.blackoutEnabled, highlightColor: .indigo)
+                Button("⌨️ 键盘") {
+                    wakeHud()
+                    toggleSmartKeyboard()
+                }
+                .hudChipStyle(highlighted: activeOverlay != .none)
+                .fixedSize()
 
-            Button("🎯 找鼠标") {
-                wakeHud()
-                viewport.findCursorCenter()
-            }
-            .hudChipStyle()
+                Button {
+                    wakeHud()
+                    let next = !showDrawer
+                    closeOverlays()
+                    showDrawer = next
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                }
+                .hudChipStyle()
+                .fixedSize()
 
-            Button("⌨️ 键盘") {
-                wakeHud()
-                toggleSmartKeyboard()
+                Button {
+                    closeOverlays()
+                    hudCollapsed = true
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .hudChipStyle()
+                .fixedSize()
             }
-            .hudChipStyle(highlighted: activeOverlay != .none)
-
-            Button {
-                wakeHud()
-                let next = !showDrawer
-                closeOverlays()
-                showDrawer = next
-            } label: {
-                Image(systemName: "gearshape.fill")
-            }
-            .hudChipStyle()
-
-            Button {
-                closeOverlays()
-                hudCollapsed = true
-            } label: {
-                Image(systemName: "xmark")
-            }
-            .hudChipStyle()
+            .font(.caption2.weight(.semibold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 10)
         }
-        .font(.caption2.weight(.semibold))
-        .foregroundColor(.white)
-        .padding(.horizontal, 10)
     }
 
     // MARK: - Portrait Bedside Layout
@@ -643,21 +678,32 @@ struct BedsideControlView: View {
     private var toastOverlay: some View {
         if let msg = rtc.toastMessage, !msg.isEmpty {
             VStack {
-                Spacer()
-                Text(msg)
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.82))
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1)
-                    )
-                    .padding(.bottom, activeOverlay == .none ? 26 : 190)
+                if activeOverlay != .none {
+                    toastPill(msg)
+                        .padding(.top, 52)
+                    Spacer()
+                } else {
+                    Spacer()
+                    toastPill(msg)
+                        .padding(.bottom, 26)
+                }
             }
             .allowsHitTesting(false)
+            .ignoresSafeArea(.keyboard)
         }
+    }
+
+    private func toastPill(_ msg: String) -> some View {
+        Text(msg)
+            .font(.caption.weight(.semibold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.82))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1)
+            )
     }
 
     // MARK: - Helpers

@@ -49,6 +49,8 @@ struct VirtualKeyboardView: View {
     @State private var lastTapTimes: [String: TimeInterval] = [:]
 
     private let impact = UIImpactFeedbackGenerator(style: .light)
+    private let keyHeight: CGFloat = 29
+    private let keySpacing: CGFloat = 4
 
     private let topExtras: [(label: String, key: String)] = [
         ("Esc", "esc"), ("Tab", "tab"),
@@ -66,20 +68,20 @@ struct VirtualKeyboardView: View {
         KeyDef(ch: "4", shift: "$"), KeyDef(ch: "5", shift: "%"), KeyDef(ch: "6", shift: "^"),
         KeyDef(ch: "7", shift: "&"), KeyDef(ch: "8", shift: "*"), KeyDef(ch: "9", shift: "("),
         KeyDef(ch: "0", shift: ")"), KeyDef(ch: "-", shift: "_"), KeyDef(ch: "=", shift: "+"),
-        KeyDef(vk: "backspace", label: "⌫", w: 1.5)
+        KeyDef(vk: "backspace", label: "⌫", w: 1.6)
     ]
 
     private let row2: [KeyDef] = [
         KeyDef(ch: "q"), KeyDef(ch: "w"), KeyDef(ch: "e"), KeyDef(ch: "r"), KeyDef(ch: "t"),
         KeyDef(ch: "y"), KeyDef(ch: "u"), KeyDef(ch: "i"), KeyDef(ch: "o"), KeyDef(ch: "p"),
-        KeyDef(ch: "[", shift: "{"), KeyDef(ch: "]", shift: "}"), KeyDef(ch: "\\", shift: "|", w: 1.2)
+        KeyDef(ch: "[", shift: "{"), KeyDef(ch: "]", shift: "}"), KeyDef(ch: "\\", shift: "|", w: 1.25)
     ]
 
     private let row3: [KeyDef] = [
         KeyDef(ch: "a"), KeyDef(ch: "s"), KeyDef(ch: "d"), KeyDef(ch: "f"), KeyDef(ch: "g"),
         KeyDef(ch: "h"), KeyDef(ch: "j"), KeyDef(ch: "k"), KeyDef(ch: "l"),
         KeyDef(ch: ";", shift: ":"), KeyDef(ch: "'", shift: "\""),
-        KeyDef(vk: "enter", label: "↵ Enter", w: 1.7)
+        KeyDef(vk: "enter", label: "↵ Enter", w: 1.8)
     ]
 
     private let row4Letters: [KeyDef] = [
@@ -90,7 +92,7 @@ struct VirtualKeyboardView: View {
     ]
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 4) {
             headerBar
             extrasStrip
             keyRow(row1)
@@ -100,8 +102,8 @@ struct VirtualKeyboardView: View {
             bottomRow
         }
         .padding(.horizontal, 8)
-        .padding(.top, 7)
-        .padding(.bottom, 8)
+        .padding(.top, 5)
+        .padding(.bottom, 6)
         .background(Color(red: 0.06, green: 0.07, blue: 0.10).opacity(0.95))
         .overlay(
             Rectangle()
@@ -113,7 +115,7 @@ struct VirtualKeyboardView: View {
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            Text("PC 全功能键盘（单击修饰键锁定下一键 · 双击常驻）")
+            Text("PC 全功能键盘（单击修饰键锁下一键 · 双击常驻）")
                 .font(.caption2)
                 .foregroundColor(.gray)
                 .lineLimit(1)
@@ -124,7 +126,7 @@ struct VirtualKeyboardView: View {
             .font(.caption2.weight(.semibold))
             .foregroundColor(.white)
             .padding(.horizontal, 9)
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
             .background(Color.blue.opacity(0.85))
             .cornerRadius(6)
 
@@ -134,7 +136,7 @@ struct VirtualKeyboardView: View {
             .font(.caption2.weight(.semibold))
             .foregroundColor(.white)
             .padding(.horizontal, 9)
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
             .background(Color(white: 0.22))
             .cornerRadius(6)
         }
@@ -150,8 +152,8 @@ struct VirtualKeyboardView: View {
                     }
                     .font(.caption2.weight(.medium))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
                     .background(Color(white: 0.17))
                     .cornerRadius(6)
                 }
@@ -160,49 +162,71 @@ struct VirtualKeyboardView: View {
     }
 
     private func keyRow(_ keys: [KeyDef]) -> some View {
-        HStack(spacing: 4) {
-            ForEach(keys) { key in
-                keyButton(key)
+        GeometryReader { geo in
+            let totalSpacing = keySpacing * CGFloat(max(0, keys.count - 1))
+            let totalWeight = keys.reduce(CGFloat(0)) { $0 + $1.widthWeight }
+            let unit = max(1, (geo.size.width - totalSpacing) / max(1, totalWeight))
+
+            HStack(spacing: keySpacing) {
+                ForEach(keys) { key in
+                    keyButton(key, width: unit * key.widthWeight)
+                }
             }
         }
+        .frame(height: keyHeight)
     }
 
     private var fourthRow: some View {
-        HStack(spacing: 4) {
-            modifierButton(title: "Shift", id: "shift", state: $shiftState, widthWeight: 1.5)
-            ForEach(row4Letters) { key in
-                keyButton(key)
+        GeometryReader { geo in
+            let shiftWeight: CGFloat = 1.6
+            let count = row4Letters.count + 1
+            let totalSpacing = keySpacing * CGFloat(max(0, count - 1))
+            let totalWeight = shiftWeight + row4Letters.reduce(CGFloat(0)) { $0 + $1.widthWeight }
+            let unit = max(1, (geo.size.width - totalSpacing) / max(1, totalWeight))
+
+            HStack(spacing: keySpacing) {
+                modifierButton(title: "Shift", id: "shift", state: $shiftState, width: unit * shiftWeight)
+                ForEach(row4Letters) { key in
+                    keyButton(key, width: unit * key.widthWeight)
+                }
             }
         }
+        .frame(height: keyHeight)
     }
 
     private var bottomRow: some View {
-        HStack(spacing: 4) {
-            modifierButton(title: "Ctrl", id: "ctrl", state: $ctrlState, widthWeight: 1.2)
-            modifierButton(title: "Alt", id: "alt", state: $altState, widthWeight: 1.1)
-            modifierButton(title: "Win", id: "win", state: $winState, widthWeight: 1.1)
+        GeometryReader { geo in
+            let weights: [CGFloat] = [1.2, 1.2, 1.2, 4.2, 1.0, 1.0, 1.0]
+            let totalSpacing = keySpacing * CGFloat(weights.count - 1)
+            let totalWeight = weights.reduce(0, +)
+            let unit = max(1, (geo.size.width - totalSpacing) / totalWeight)
 
-            Button {
-                impact.impactOccurred()
-                dispatchVirtualKey("space")
-            } label: {
-                Text("Space")
-                    .font(.caption.weight(.medium))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 32)
-                    .background(Color(white: 0.19))
-                    .cornerRadius(6)
+            HStack(spacing: keySpacing) {
+                modifierButton(title: "Ctrl", id: "ctrl", state: $ctrlState, width: unit * weights[0])
+                modifierButton(title: "Alt", id: "alt", state: $altState, width: unit * weights[1])
+                modifierButton(title: "Win", id: "win", state: $winState, width: unit * weights[2])
+
+                Button {
+                    impact.impactOccurred()
+                    dispatchVirtualKey("space")
+                } label: {
+                    Text("Space")
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.white)
+                        .frame(width: unit * weights[3], height: keyHeight)
+                        .background(Color(white: 0.19))
+                        .cornerRadius(6)
+                }
+
+                arrowKey("←", "left", width: unit * weights[4])
+                arrowKey("↓", "down", width: unit * weights[5])
+                arrowKey("→", "right", width: unit * weights[6])
             }
-            .layoutPriority(2)
-
-            arrowKey("←", "left")
-            arrowKey("↓", "down")
-            arrowKey("→", "right")
         }
+        .frame(height: keyHeight)
     }
 
-    private func arrowKey(_ label: String, _ vk: String) -> some View {
+    private func arrowKey(_ label: String, _ vk: String, width: CGFloat) -> some View {
         Button {
             impact.impactOccurred()
             dispatchVirtualKey(vk)
@@ -210,13 +234,13 @@ struct VirtualKeyboardView: View {
             Text(label)
                 .font(.caption.weight(.semibold))
                 .foregroundColor(.white)
-                .frame(width: 38, height: 32)
+                .frame(width: width, height: keyHeight)
                 .background(Color(white: 0.16))
                 .cornerRadius(6)
         }
     }
 
-    private func keyButton(_ def: KeyDef) -> some View {
+    private func keyButton(_ def: KeyDef, width: CGFloat) -> some View {
         let displayLabel: String = {
             if let ch = def.charKey {
                 if shiftState.isActive {
@@ -238,15 +262,13 @@ struct VirtualKeyboardView: View {
             Text(displayLabel)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 32)
+                .frame(width: width, height: keyHeight)
                 .background(def.vkKey != nil ? Color(white: 0.15) : Color(white: 0.21))
                 .cornerRadius(6)
         }
-        .frame(minWidth: 22 * def.widthWeight)
     }
 
-    private func modifierButton(title: String, id: String, state: Binding<ModifierState>, widthWeight: CGFloat) -> some View {
+    private func modifierButton(title: String, id: String, state: Binding<ModifierState>, width: CGFloat) -> some View {
         let bg: Color = {
             switch state.wrappedValue {
             case .off: return Color(white: 0.15)
@@ -272,7 +294,7 @@ struct VirtualKeyboardView: View {
             Text(state.wrappedValue == .locked ? "\(title)•" : title)
                 .font(.caption.weight(.semibold))
                 .foregroundColor(.white)
-                .frame(width: 44 * widthWeight, height: 32)
+                .frame(width: width, height: keyHeight)
                 .background(bg)
                 .cornerRadius(6)
         }

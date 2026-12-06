@@ -107,7 +107,7 @@ private final class DisplayLinkProxy: NSObject {
     }
 }
 
-final class RemoteStageUIView: UIView {
+final class RemoteStageUIView: UIView, RTCVideoViewDelegate {
     let videoView: RTCMTLVideoView = {
         let v = RTCMTLVideoView(frame: .zero)
         v.videoContentMode = .scaleAspectFit
@@ -172,6 +172,7 @@ final class RemoteStageUIView: UIView {
         clipsToBounds = true
         isMultipleTouchEnabled = true
         addSubview(videoView)
+        videoView.delegate = self
 
         lightImpact.prepare()
         mediumImpact.prepare()
@@ -479,9 +480,16 @@ final class RemoteStageUIView: UIView {
                 cancelLongPress()
             }
             if !longPressFired {
-                let accel = 0.65 + min(1.65, pow(step, 0.72) * 0.16)
-                accDx += rawDx * sensitivity * accel
-                accDy += rawDy * sensitivity * accel
+                if touchMode == .direct && isLeftDragging {
+                    let scaleX = desktopSize.width / max(1, vidBaseW * vScale)
+                    let scaleY = desktopSize.height / max(1, vidBaseH * vScale)
+                    accDx += rawDx * scaleX
+                    accDy += rawDy * scaleY
+                } else {
+                    let accel = 0.65 + min(1.65, pow(step, 0.72) * 0.16)
+                    accDx += rawDx * sensitivity * accel
+                    accDy += rawDy * sensitivity * accel
+                }
                 scheduleFlush()
             }
         } else if n == 2 {
@@ -606,6 +614,16 @@ final class RemoteStageUIView: UIView {
             isLeftDragging = false
             onDragStateChanged?(false)
             onButton?("left", "up")
+        }
+    }
+
+    func videoView(_ videoView: RTCVideoRenderer, didChangeVideoSize size: CGSize) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if size.width > 0 && size.height > 0 && self.desktopSize != size {
+                self.desktopSize = size
+                self.setNeedsLayout()
+            }
         }
     }
 }

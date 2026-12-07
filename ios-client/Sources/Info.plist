@@ -59,8 +59,6 @@
 	<string>ZeroDesk 需要访问您的局域网以自动发现同 Wi-Fi 下的 Windows 电脑主机、发送唤醒魔术包并建立超低延迟桌面串流连接。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>

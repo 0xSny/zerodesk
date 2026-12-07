@@ -183,25 +183,32 @@ final class WebRTCManager: NSObject, ObservableObject {
                 self.isConnecting = true
                 self.statusText = "探测公网网关..."
                 self.errorMessage = ""
-                let probe = await discovery.probeGatewayStatus(baseURL: wanBase, timeout: 2.5)
+                let probe = await discovery.probeGatewayStatus(baseURL: wanBase, timeout: 3.5)
                 guard !Task.isCancelled else { return }
+                let effectiveWAN = probe.resolvedBaseURL ?? wanBase
                 if let mac = probe.macAddress, !mac.isEmpty {
                     settings.hostMAC = mac
                 }
                 if probe.requirePassword {
                     self.requirePassword = true
                 }
-                if probe.reachable && probe.isN1Gateway && !probe.pcOnline {
+                if !probe.reachable {
+                    self.isConnecting = false
+                    self.statusText = "公网无法连接"
+                    self.errorMessage = probe.message
+                    return
+                }
+                if probe.isN1Gateway && !probe.pcOnline {
                     self.isConnecting = false
                     self.pcOfflineViaGateway = true
-                    self.activeEndpointURL = wanBase
+                    self.activeEndpointURL = effectiveWAN
                     self.activeIsWAN = true
                     self.statusText = "电脑未开机"
                     self.errorMessage = ""
                     return
                 }
                 self.connectToEndpoint(
-                    baseURL: wanBase,
+                    baseURL: effectiveWAN,
                     isWAN: true,
                     pin: pin,
                     password: password,
@@ -234,8 +241,9 @@ final class WebRTCManager: NSObject, ObservableObject {
                     self.isConnecting = true
                     self.statusText = "探测公网网关..."
                     self.errorMessage = ""
-                    let probe = await discovery.probeGatewayStatus(baseURL: wanBase, timeout: 2.5)
+                    let probe = await discovery.probeGatewayStatus(baseURL: wanBase, timeout: 3.5)
                     guard !Task.isCancelled else { return }
+                    let effectiveWAN = probe.resolvedBaseURL ?? wanBase
                     if let mac = probe.macAddress, !mac.isEmpty {
                         settings.hostMAC = mac
                     }
@@ -245,7 +253,7 @@ final class WebRTCManager: NSObject, ObservableObject {
                     if probe.reachable && probe.isN1Gateway && !probe.pcOnline {
                         self.isConnecting = false
                         self.pcOfflineViaGateway = true
-                        self.activeEndpointURL = wanBase
+                        self.activeEndpointURL = effectiveWAN
                         self.activeIsWAN = true
                         self.statusText = "电脑未开机"
                         self.errorMessage = ""
@@ -253,7 +261,7 @@ final class WebRTCManager: NSObject, ObservableObject {
                     }
                     if probe.reachable {
                         self.connectToEndpoint(
-                            baseURL: wanBase,
+                            baseURL: effectiveWAN,
                             isWAN: true,
                             pin: pin,
                             password: password,
@@ -261,6 +269,10 @@ final class WebRTCManager: NSObject, ObservableObject {
                         )
                         return
                     }
+                    self.isConnecting = false
+                    self.statusText = "无法连接"
+                    self.errorMessage = probe.message + (lanBase != nil ? "（内网 \(lanBase!) 同样不可达）" : "")
+                    return
                 }
 
                 if let lanBase {
@@ -285,7 +297,12 @@ final class WebRTCManager: NSObject, ObservableObject {
         let pin = settings.pinCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let password = settings.wanPassword
         let mac = settings.hostMAC.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wanBase = settings.wanBaseURL
+        let wanBase: String? = {
+            if self.activeIsWAN, !self.activeEndpointURL.isEmpty {
+                return self.activeEndpointURL
+            }
+            return settings.wanBaseURL
+        }()
         let n1Base = URLNormalizer.normalizeBaseURL(settings.n1LANIP, defaultPort: 9529)
         let lanBase = settings.lanBaseURL
 
@@ -297,9 +314,15 @@ final class WebRTCManager: NSObject, ObservableObject {
             guard let self else { return }
             var sentOK = false
             var failMessage = ""
+            var resolvedWAN = wanBase
 
             if let wanBase {
-                let res = await discovery.triggerGatewayWoL(baseURL: wanBase, pin: pin, password: password)
+                let probe = await discovery.probeGatewayStatus(baseURL: wanBase, timeout: 2.5)
+                if let working = probe.resolvedBaseURL {
+                    resolvedWAN = working
+                }
+                let targetWAN = resolvedWAN ?? wanBase
+                let res = await discovery.triggerGatewayWoL(baseURL: targetWAN, pin: pin, password: password)
                 if res.ok {
                     sentOK = true
                 } else {
@@ -360,14 +383,14 @@ final class WebRTCManager: NSObject, ObservableObject {
                     }
                 }
 
-                if settings.routeMode != .lanOnly, let wanBase {
-                    let g = await discovery.probeGatewayStatus(baseURL: wanBase, timeout: 1.5)
+                if settings.routeMode != .lanOnly, let targetWAN = resolvedWAN {
+                    let g = await discovery.probeGatewayStatus(baseURL: targetWAN, timeout: 1.5)
                     if g.reachable && g.pcOnline {
                         self.isWakingPC = false
                         self.pcOfflineViaGateway = false
                         self.wakeProgressText = "电脑已上线，正在进入桌面..."
                         self.connectToEndpoint(
-                            baseURL: wanBase,
+                            baseURL: g.resolvedBaseURL ?? targetWAN,
                             isWAN: true,
                             pin: pin,
                             password: password,

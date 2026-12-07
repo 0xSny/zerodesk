@@ -26,8 +26,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zerodesk.bedside
         PRODUCT_NAME: ZeroDesk
-        MARKETING_VERSION: "2.0.2"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "2.0.3"
+        CURRENT_PROJECT_VERSION: "8"
         SWIFT_VERSION: "5.9"
         INFOPLIST_FILE: Sources/Info.plist
         GENERATE_INFOPLIST_FILE: NO

@@ -64,6 +64,7 @@ struct GatewayProbeResult {
     let isN1Gateway: Bool
     let macAddress: String?
     let requirePassword: Bool
+    let resolvedBaseURL: String?
     let message: String
 }
 
@@ -158,16 +159,49 @@ final class DiscoveryAndWoL: ObservableObject {
         }
     }
 
-    nonisolated func probeGatewayStatus(baseURL: String, timeout: TimeInterval = 2.5) async -> GatewayProbeResult {
-        guard let normalized = URLNormalizer.normalizeBaseURL(baseURL, defaultPort: nil),
-              let statusURL = URL(string: "\(normalized)/api/gateway/status") else {
+    nonisolated func probeGatewayStatus(baseURL: String, timeout: TimeInterval = 3.0) async -> GatewayProbeResult {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitScheme = trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://")
+        guard let primary = URLNormalizer.normalizeBaseURL(trimmed, defaultPort: nil) else {
             return GatewayProbeResult(
                 reachable: false,
                 pcOnline: false,
                 isN1Gateway: false,
                 macAddress: nil,
                 requirePassword: false,
+                resolvedBaseURL: nil,
                 message: "公网地址格式无效"
+            )
+        }
+
+        let first = await probeSingleGatewayEndpoint(normalized: primary, timeout: timeout)
+        if first.reachable {
+            return first
+        }
+
+        // Automatically try alternate scheme (http <-> https) when user didn't force scheme,
+        // or when TLS failed on a non-443 port (e.g. https://domain:9529 -> http://domain:9529)
+        let isNon443HTTPS = primary.lowercased().hasPrefix("https://") && (URLComponents(string: primary)?.port ?? 443) != 443
+        if (!explicitScheme || isNon443HTTPS), let alt = URLNormalizer.alternateSchemeURL(primary) {
+            let second = await probeSingleGatewayEndpoint(normalized: alt, timeout: timeout)
+            if second.reachable {
+                return second
+            }
+        }
+
+        return first
+    }
+
+    private nonisolated func probeSingleGatewayEndpoint(normalized: String, timeout: TimeInterval) async -> GatewayProbeResult {
+        guard let statusURL = URL(string: "\(normalized)/api/gateway/status") else {
+            return GatewayProbeResult(
+                reachable: false,
+                pcOnline: false,
+                isN1Gateway: false,
+                macAddress: nil,
+                requirePassword: false,
+                resolvedBaseURL: nil,
+                message: "公网地址格式无效：\(normalized)"
             )
         }
 
@@ -178,24 +212,33 @@ final class DiscoveryAndWoL: ObservableObject {
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
 
+        var lastErrDesc = ""
+
         var req = URLRequest(url: statusURL, timeoutInterval: timeout)
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalCacheData
 
-        if let (data, resp) = try? await session.data(for: req),
-           let http = resp as? HTTPURLResponse,
-           http.statusCode == 200,
-           let reply = try? JSONDecoder().decode(GatewayStatusReply.self, from: data),
-           reply.gateway == "zerodesk-n1" {
-            let statusDesc = reply.pcOnline ? "电脑在线" : "电脑已关机 / 睡眠（可一键唤醒）"
-            return GatewayProbeResult(
-                reachable: true,
-                pcOnline: reply.pcOnline,
-                isN1Gateway: true,
-                macAddress: reply.macAddress,
-                requirePassword: reply.requirePassword ?? false,
-                message: "N1 网关连通正常 · \(statusDesc)"
-            )
+        do {
+            let (data, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse {
+                if http.statusCode == 200,
+                   let reply = try? JSONDecoder().decode(GatewayStatusReply.self, from: data),
+                   reply.gateway == "zerodesk-n1" {
+                    let statusDesc = reply.pcOnline ? "电脑在线" : "电脑已关机 / 睡眠（可一键唤醒）"
+                    return GatewayProbeResult(
+                        reachable: true,
+                        pcOnline: reply.pcOnline,
+                        isN1Gateway: true,
+                        macAddress: reply.macAddress,
+                        requirePassword: reply.requirePassword ?? false,
+                        resolvedBaseURL: normalized,
+                        message: "N1 网关连通正常 · \(statusDesc)（\(normalized)）"
+                    )
+                }
+                lastErrDesc = "HTTP \(http.statusCode)"
+            }
+        } catch {
+            lastErrDesc = error.localizedDescription
         }
 
         // Fallback: direct Windows host /api/health without N1 gateway
@@ -204,29 +247,42 @@ final class DiscoveryAndWoL: ObservableObject {
             hReq.httpMethod = "GET"
             hReq.cachePolicy = .reloadIgnoringLocalCacheData
 
-            if let (data, resp) = try? await session.data(for: hReq),
-               let http = resp as? HTTPURLResponse,
-               http.statusCode == 200,
-               let decoded = try? JSONDecoder().decode(HealthProbeReply.self, from: data),
-               decoded.service == "zerodesk-host" {
-                return GatewayProbeResult(
-                    reachable: true,
-                    pcOnline: true,
-                    isN1Gateway: false,
-                    macAddress: decoded.macAddress,
-                    requirePassword: false,
-                    message: "电脑公网直连正常：\(decoded.hostname ?? normalized)"
-                )
+            do {
+                let (data, resp) = try await session.data(for: hReq)
+                if let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 200,
+                       let decoded = try? JSONDecoder().decode(HealthProbeReply.self, from: data),
+                       decoded.service == "zerodesk-host" {
+                        return GatewayProbeResult(
+                            reachable: true,
+                            pcOnline: true,
+                            isN1Gateway: false,
+                            macAddress: decoded.macAddress,
+                            requirePassword: false,
+                            resolvedBaseURL: normalized,
+                            message: "电脑公网直连正常：\(decoded.hostname ?? normalized)"
+                        )
+                    }
+                    if lastErrDesc.isEmpty {
+                        lastErrDesc = "HTTP \(http.statusCode)"
+                    }
+                }
+            } catch {
+                if lastErrDesc.isEmpty {
+                    lastErrDesc = error.localizedDescription
+                }
             }
         }
 
+        let errSuffix = lastErrDesc.isEmpty ? "" : "（\(lastErrDesc)）"
         return GatewayProbeResult(
             reachable: false,
             pcOnline: false,
             isN1Gateway: false,
             macAddress: nil,
             requirePassword: false,
-            message: "无法连接到公网入口：\(normalized)"
+            resolvedBaseURL: nil,
+            message: "无法连接到公网入口 \(normalized)\(errSuffix)"
         )
     }
 

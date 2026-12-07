@@ -124,8 +124,18 @@ enum URLNormalizer {
         var candidate = trimmed
         if !hasScheme {
             let hostPart = trimmed.split(separator: "/").first.map(String.init) ?? trimmed
-            let hostOnly = hostPart.split(separator: ":").first.map(String.init) ?? hostPart
-            let scheme = (isIPv4(hostOnly) || hostOnly.lowercased() == "localhost") ? "http://" : "https://"
+            let hostParts = hostPart.split(separator: ":")
+            let hostOnly = hostParts.first.map(String.init) ?? hostPart
+            let explicitPort: Int? = (hostParts.count >= 2) ? Int(hostParts[1]) : nil
+
+            let scheme: String
+            if let port = explicitPort, port != 443 {
+                scheme = "http://"
+            } else if isIPv4(hostOnly) || hostOnly.lowercased() == "localhost" {
+                scheme = "http://"
+            } else {
+                scheme = "https://"
+            }
             candidate = scheme + trimmed
         }
 
@@ -145,6 +155,17 @@ enum URLNormalizer {
 
         guard let result = comps.string else { return nil }
         return result.hasSuffix("/") ? String(result.dropLast()) : result
+    }
+
+    static func alternateSchemeURL(_ normalizedBase: String) -> String? {
+        let lower = normalizedBase.lowercased()
+        if lower.hasPrefix("https://") {
+            return "http://" + normalizedBase.dropFirst(8)
+        }
+        if lower.hasPrefix("http://") {
+            return "https://" + normalizedBase.dropFirst(7)
+        }
+        return nil
     }
 
     static func isPrivateHost(_ host: String) -> Bool {

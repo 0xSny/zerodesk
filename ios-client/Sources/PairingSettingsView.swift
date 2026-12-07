@@ -139,7 +139,7 @@ struct PairingSettingsView: View {
 
     private var wanParamsSection: some View {
         Section("公网 / N1 网关参数（外网 5G 直连）") {
-            TextField("公网地址 (如 https://desk.example.com)", text: $settings.wanURL)
+            TextField("公网地址 (如 http://域名:9529 或 https://域名)", text: $settings.wanURL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -170,6 +170,9 @@ struct PairingSettingsView: View {
                 Task {
                     let res = await discovery.probeGatewayStatus(baseURL: target)
                     wanProbeMessage = res.message
+                    if res.reachable, let resolved = res.resolvedBaseURL {
+                        settings.wanURL = resolved
+                    }
                     if let mac = res.macAddress, !mac.isEmpty {
                         settings.hostMAC = mac
                     }
